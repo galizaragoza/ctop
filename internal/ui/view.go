@@ -111,7 +111,7 @@ func (m Model) footer(l layout) string {
 		key("q", "quit"),
 		key("p", "pause"),
 		key("s", "sort:"+m.sort.String()),
-		key("a", "agents only"),
+		key("a", "agent procs"),
 		key("tab", "win:"+m.window.String()),
 		key("↑↓", "scroll"),
 		key("+/-", m.opts.Interval.String()),

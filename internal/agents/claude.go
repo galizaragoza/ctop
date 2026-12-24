@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,7 @@ type Claude struct {
 	refreshRun func(context.Context) error
 	refreshed  time.Time // last attempt
 	refreshing atomic.Bool
+	loggedOut  atomic.Bool // the last attempt found no login
 }
 
 // NewClaude returns a provider for the Claude Code data directory dir. An
@@ -73,7 +75,11 @@ func (c *Claude) RefreshLimits(every time.Duration) {
 // refreshLimits starts a background renewal if the limits are due for one.
 // The result is picked up by loadConfig once .claude.json has been rewritten.
 func (c *Claude) refreshLimits(now time.Time) {
-	if c.refresh <= 0 || now.Sub(c.limitsAt) < c.refresh || now.Sub(c.refreshed) < c.refresh {
+	retry := c.refresh
+	if c.loggedOut.Load() {
+		retry = min(retry, minLimitRefresh) // notice a new login promptly
+	}
+	if c.refresh <= 0 || now.Sub(c.limitsAt) < c.refresh || now.Sub(c.refreshed) < retry {
 		return
 	}
 	if !c.refreshing.CompareAndSwap(false, true) {
@@ -84,27 +90,49 @@ func (c *Claude) refreshLimits(now time.Time) {
 		defer c.refreshing.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), limitRefreshTimeout)
 		defer cancel()
-		// A failure (not logged in, offline) just leaves the old limits in
-		// place, with their age on display; the next attempt is a period away.
-		_ = c.refreshRun(ctx)
+		// Any failure leaves the old limits in place, with their age on
+		// display. Only a missing login is reported, as it will not resolve
+		// itself the way being offline does.
+		c.loggedOut.Store(errors.Is(c.refreshRun(ctx), errLoggedOut))
 	}()
 }
 
+// errLoggedOut is returned by [Claude.runUsage] if Claude Code has no login.
+var errLoggedOut = errors.New("claude is not logged in")
+
+// loggedOut interprets the output of `claude auth status`. Anything but a
+// clear "no", such as an error from a version without the command, is false.
+func loggedOut(status []byte) bool {
+	var s struct {
+		LoggedIn *bool `json:"loggedIn"`
+	}
+	return json.Unmarshal(status, &s) == nil && s.LoggedIn != nil && !*s.LoggedIn
+}
+
 // runUsage runs `claude -p /usage` without leaving a session log behind.
+// That succeeds without fetching any limits when logged out, so the login is
+// checked first.
 func (c *Claude) runUsage(ctx context.Context) error {
 	bin, err := exec.LookPath("claude")
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, bin, "-p", "/usage", "--no-session-persistence")
-	cmd.Dir = os.TempDir() // keep project settings and CLAUDE.md files out of it
-	cmd.WaitDelay = time.Second
-	// Point it at a data directory chosen with -claude-dir. The default one
-	// must stay implicit, as naming it would move .claude.json inside it.
-	if home, _ := os.UserHomeDir(); c.dir != filepath.Join(home, ".claude") {
-		cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+c.dir)
+	command := func(args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Dir = os.TempDir() // keep project settings and CLAUDE.md files out of it
+		cmd.WaitDelay = time.Second
+		// Point it at a data directory chosen with -claude-dir. The default one
+		// must stay implicit, as naming it would move .claude.json inside it.
+		if home, _ := os.UserHomeDir(); c.dir != filepath.Join(home, ".claude") {
+			cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+c.dir)
+		}
+		return cmd
 	}
-	return cmd.Run()
+	// The exit status is non-zero when logged out; the output decides.
+	if status, _ := command("auth", "status").Output(); loggedOut(status) {
+		return errLoggedOut
+	}
+	return command("-p", "/usage", "--no-session-persistence").Run()
 }
 
 // claudeLog is the parsing state of one session log.
@@ -176,6 +204,9 @@ func (c *Claude) Snapshot(now time.Time) Snapshot {
 	c.loadConfig()
 	c.refreshLimits(now)
 	snap.Plan, snap.Limits, snap.LimitsAt = c.plan, c.limits, c.limitsAt
+	if c.loggedOut.Load() {
+		snap.LimitsNote = "claude CLI is logged out · run `claude auth login`"
+	}
 	return snap
 }
 
@@ -294,6 +325,18 @@ var claudeLimitNames = map[string]string{
 	"weekly_sonnet": "weekly sonnet",
 }
 
+// claudeLimitWindow returns the length of a limit kind's window, 0 if unknown.
+func claudeLimitWindow(kind string) time.Duration {
+	switch {
+	case kind == "session":
+		return 5 * time.Hour
+	case strings.HasPrefix(kind, "weekly"):
+		return 7 * 24 * time.Hour
+	default:
+		return 0
+	}
+}
+
 // loadConfig refreshes the plan and rate limits if .claude.json changed.
 func (c *Claude) loadConfig() {
 	// The live file sits inside a custom config dir but next to the default
@@ -337,23 +380,28 @@ func (c *Claude) apply(cfg *claudeConfig) {
 		if !ok {
 			name = strings.ReplaceAll(l.Kind, "_", " ")
 		}
-		c.limits = append(c.limits, Limit{Name: name, UsedPercent: l.Percent, ResetsAt: l.ResetsAt})
+		c.limits = append(c.limits, Limit{Name: name, UsedPercent: l.Percent, ResetsAt: l.ResetsAt, Window: claudeLimitWindow(l.Kind)})
 	}
 	if len(c.limits) > 0 {
 		return
 	}
 	// Older clients only cache the per-bucket form.
 	for _, b := range []struct {
-		name   string
+		kind   string
 		bucket *claudeBucket
 	}{
-		{"session 5h", u.FiveHour},
-		{"weekly", u.SevenDay},
-		{"weekly opus", u.Opus},
-		{"weekly sonnet", u.Sonnet},
+		{"session", u.FiveHour},
+		{"weekly_all", u.SevenDay},
+		{"weekly_opus", u.Opus},
+		{"weekly_sonnet", u.Sonnet},
 	} {
 		if b.bucket != nil {
-			c.limits = append(c.limits, Limit{Name: b.name, UsedPercent: b.bucket.Utilization, ResetsAt: b.bucket.ResetsAt})
+			c.limits = append(c.limits, Limit{
+				Name:        claudeLimitNames[b.kind],
+				UsedPercent: b.bucket.Utilization,
+				ResetsAt:    b.bucket.ResetsAt,
+				Window:      claudeLimitWindow(b.kind),
+			})
 		}
 	}
 }

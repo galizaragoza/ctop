@@ -37,13 +37,22 @@ func (m Model) agentColumn(w, h int) string {
 		return box("ai agents", "", w, h, colSys, []string{styleDim.Render(" scanning session logs…")})
 	}
 	iw := w - 2
+	// With the system column out of the way there is room for more detail:
+	// a dashboard if the terminal is wide, else the single column plus the
+	// headline numbers and limit projections.
+	solo := !m.layout().sys
+	dash := solo && w >= wideWidth
 	content := make([][]string, len(m.agents))
 	shown := m.shownAgents()
 	var installed []int
 	for _, i := range shown {
 		if m.agents[i].Installed {
 			installed = append(installed, i)
-			content[i] = m.agentLines(i, iw, h >= 50)
+			if dash {
+				content[i] = m.dashboardLines(i, iw, h-2)
+			} else {
+				content[i] = m.agentLines(i, iw, h >= 50, solo)
+			}
 		}
 	}
 	if len(installed) == 0 {
@@ -79,6 +88,10 @@ func (m Model) agentColumn(w, h int) string {
 	for n, i := range shown {
 		s := &m.agents[i]
 		if s.Installed {
+			if dash {
+				// Recompose for the final height instead of clipping.
+				content[i] = m.dashboardLines(i, iw, heights[i]-2)
+			}
 			boxes[n] = box(strings.ToLower(s.Name), agentInfo(s), w, heights[i], agentColor(s.ID), content[i])
 		} else {
 			boxes[n] = box(strings.ToLower(s.Name), "", w, heights[i], colDim, []string{styleDim.Render(" not detected")})
@@ -89,8 +102,9 @@ func (m Model) agentColumn(w, h int) string {
 
 // agentLines renders everything known about provider i, w cells wide, most
 // important sections first so that a box too short for all of it clips the
-// least important ones.
-func (m Model) agentLines(i, w int, tall bool) []string {
+// least important ones. With solo set it includes the headline numbers and
+// limit projections that the combined view has no room for.
+func (m Model) agentLines(i, w int, tall, solo bool) []string {
 	s := &m.agents[i]
 	accent := lipgloss.NewStyle().Foreground(agentColor(s.ID))
 	now := time.Now()
@@ -99,10 +113,14 @@ func (m Model) agentLines(i, w int, tall bool) []string {
 	if s.Error != "" {
 		lines = append(lines, heatStyle(100).Render(" "+s.Error))
 	}
-	lines = append(lines, limitLines(s, w, now)...)
+	lines = append(lines, limitLines(s, w, now, solo)...)
 	if s.Windows[agents.Window7d].Calls == 0 {
 		return append(lines, "", styleDim.Render(" no sessions in the last 7 days"))
 	}
+	if solo {
+		lines = append(lines, headlineLines(&s.Windows[m.window], m.window, w, now)...)
+	}
+	lines = append(lines, section("usage", w))
 	lines = append(lines, m.usageLines(s, w)...)
 
 	// Activity sparkline, two rows high when there is height to spare.
@@ -167,10 +185,18 @@ func (m Model) agentStatus(i int) string {
 		styleDim.Render(fmt.Sprintf("  cpu %.1f%%  mem %s", cpu, humanBytes(float64(rss))))
 }
 
-// limitLines renders the provider's rate limits as meters.
-func limitLines(s *agents.Snapshot, w int, now time.Time) []string {
+// limitLines renders the provider's rate limits as meters, optionally with
+// a projection of where each is heading.
+func limitLines(s *agents.Snapshot, w int, now time.Time, pace bool) []string {
+	var note []string
+	if s.LimitsNote != "" {
+		note = []string{lipgloss.NewStyle().Foreground(colWarn).Render(" ! " + s.LimitsNote)}
+	}
 	if len(s.Limits) == 0 {
-		return []string{section("limits", w), styleDim.Render(" not reported yet")}
+		if note == nil {
+			note = []string{styleDim.Render(" not reported yet")}
+		}
+		return append([]string{section("limits", w)}, note...)
 	}
 	caption := "limits"
 	if !s.LimitsAt.IsZero() {
@@ -179,6 +205,10 @@ func limitLines(s *agents.Snapshot, w int, now time.Time) []string {
 	lines := []string{section(caption, w)}
 
 	const nameW, pctW, resetW = 15, 5, 18
+	paceW := 0
+	if pace {
+		paceW = 21
+	}
 	for _, l := range s.Limits {
 		pct, reset := l.UsedPercent, ""
 		switch {
@@ -191,11 +221,33 @@ func limitLines(s *agents.Snapshot, w int, now time.Time) []string {
 			reset = "resets in " + humanDuration(l.ResetsAt.Sub(now))
 		}
 		lines = append(lines, styleText.Render(" "+fit(l.Name, nameW-1))+
-			meter(pct, w-nameW-pctW-resetW)+
+			meter(pct, w-nameW-pctW-resetW-paceW)+
 			heatStyle(pct).Render(right(fmt.Sprintf("%.0f%%", pct), pctW))+
+			right(paceText(l, s.LimitsAt, now), paceW)+
 			styleDim.Render(right(reset, resetW)))
 	}
-	return lines
+	return append(lines, note...)
+}
+
+// paceText describes where limit l, reported at the given time, is heading:
+// when it fills up, or how much of it will be used when it resets.
+func paceText(l agents.Limit, at, now time.Time) string {
+	if !l.ResetsAt.IsZero() && !now.Before(l.ResetsAt) {
+		return "" // the report describes a window that is over
+	}
+	p, ok := l.Pace(at)
+	switch {
+	case l.UsedPercent >= 100:
+		return heatStyle(100).Render("full")
+	case !ok:
+		return ""
+	case p.FullAt.IsZero():
+		return styleDim.Render(fmt.Sprintf("≈%.0f%% at reset", p.AtReset))
+	case !now.Before(p.FullAt):
+		return heatStyle(100).Render("likely full by now")
+	default:
+		return heatStyle(100).Render("full in " + humanDuration(p.FullAt.Sub(now)))
+	}
 }
 
 // usageLines renders the token usage of every window as a table. The window
@@ -224,7 +276,7 @@ func (m Model) usageLines(s *agents.Snapshot, w int) []string {
 	for _, c := range cols {
 		head.WriteString(right(c.title, colW))
 	}
-	lines := []string{section("usage", w), styleDim.Render(head.String())}
+	lines := []string{styleDim.Render(head.String())}
 	for win := range agents.NumWindows {
 		ws := &s.Windows[win]
 		var row strings.Builder
@@ -300,6 +352,27 @@ func toolRows(ws *agents.WindowStats, w int) []string {
 	return []string{line}
 }
 
+// sessionTitle names a session by its title, directory or ID, whichever is
+// known first, and counts its subagents.
+func sessionTitle(sess *agents.Session) string {
+	title := sess.Title
+	switch {
+	case title != "":
+	case sess.Dir != "":
+		title = filepath.Base(sess.Dir)
+	default:
+		title = sess.ID[:min(len(sess.ID), 8)]
+	}
+	switch sess.Subagents {
+	case 0:
+	case 1:
+		title += " (+1 subagent)"
+	default:
+		title += fmt.Sprintf(" (+%d subagents)", sess.Subagents)
+	}
+	return title
+}
+
 // sessionRows renders the most recently active sessions.
 func sessionRows(s *agents.Snapshot, w int, now time.Time) []string {
 	const tokW, ageW = 7, 13
@@ -307,18 +380,7 @@ func sessionRows(s *agents.Snapshot, w int, now time.Time) []string {
 	rows := make([]string, 0, len(s.Sessions))
 	for i := range s.Sessions {
 		sess := &s.Sessions[i]
-		title := sess.Title
-		switch {
-		case title != "":
-		case sess.Dir != "":
-			title = filepath.Base(sess.Dir)
-		default:
-			title = sess.ID[:min(len(sess.ID), 8)]
-		}
-		if sess.Subagents > 0 {
-			title += fmt.Sprintf(" (+%d subagents)", sess.Subagents)
-		}
-
+		title := sessionTitle(sess)
 		age := now.Sub(sess.Last)
 		dot := styleDim.Render(" ○ ")
 		if age < activeWithin {

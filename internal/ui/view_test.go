@@ -75,6 +75,12 @@ func TestRenderFillsScreen(t *testing.T) {
 		"no usage":     func(m *Model) { m.agents[0].Windows = [agents.NumWindows]agents.WindowStats{} },
 		"empty":        func(m *Model) { *m = New(nil, nil, Options{}) },
 	}
+	variants["dashboard, both present"] = func(m *Model) { variants["both present"](m); m.hidden = 1 }
+	variants["dashboard, no usage"] = func(m *Model) { variants["no usage"](m); m.hidden = 1 }
+	variants["dashboard, quiet window"] = func(m *Model) {
+		m.agents[0].Windows[m.window] = agents.WindowStats{}
+		m.hidden = 1
+	}
 	// Every combination of the system, Claude and Codex panels.
 	for hidden := panelSet(1); hidden < 1<<3; hidden++ {
 		variants[fmt.Sprintf("hidden %03b", hidden)] = func(m *Model) { m.hidden = hidden }
@@ -149,7 +155,7 @@ func TestKeys(t *testing.T) {
 	}
 	press('4', "4") // no such panel
 	press('2', "2")
-	if out := m.render(); m.hidden != 0b101 || !strings.Contains(out, "claude code") || strings.Contains(out, "codex") || strings.Contains(out, "proc") {
+	if out := m.render(); m.hidden != 0b101 || !strings.Contains(out, "claude code") || strings.Contains(out, "codex") || strings.Contains(out, "COMMAND") {
 		t.Errorf("hidden = %03b, want only the Claude panel drawn", m.hidden)
 	}
 	press('p', "p")

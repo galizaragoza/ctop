@@ -127,7 +127,11 @@ func (c *Codex) Snapshot(now time.Time) Snapshot {
 			if l == nil {
 				continue
 			}
-			limit := Limit{Name: codexWindowName(l.WindowMinutes), UsedPercent: l.UsedPercent}
+			limit := Limit{
+				Name:        codexWindowName(l.WindowMinutes),
+				UsedPercent: l.UsedPercent,
+				Window:      time.Duration(l.WindowMinutes) * time.Minute,
+			}
 			if l.ResetsAt > 0 {
 				limit.ResetsAt = time.Unix(l.ResetsAt, 0)
 			}

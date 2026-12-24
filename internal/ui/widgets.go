@@ -20,6 +20,8 @@ var (
 	colRx     = lipgloss.Color("#7dcfff")
 	colTx     = lipgloss.Color("#bb9af7")
 	colOK     = lipgloss.Color("#9ece6a")
+	colOutput = lipgloss.Color("#e0af68")
+	colWarn   = lipgloss.Color("#e0af68")
 
 	styleText = lipgloss.NewStyle().Foreground(colText)
 	styleDim  = lipgloss.NewStyle().Foreground(colDim)

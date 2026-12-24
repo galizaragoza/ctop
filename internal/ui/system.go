@@ -140,7 +140,7 @@ func (m Model) procBox(w, h int) string {
 
 	info := fmt.Sprintf("%d procs · by %s", len(rows), m.sort)
 	if m.agentsOnly {
-		info = "agents only · " + info
+		info = "agent procs · " + info
 	}
 	return box("proc", styleDim.Render(info), w, h, colSys, lines)
 }

@@ -39,6 +39,9 @@ type Usage struct {
 // Total returns all tokens processed, cached or not.
 func (u Usage) Total() int64 { return u.Input + u.Output + u.CacheRead + u.CacheWrite }
 
+// Prompt returns the tokens sent to the model, cached or not.
+func (u Usage) Prompt() int64 { return u.Input + u.CacheRead + u.CacheWrite }
+
 // Fresh returns the tokens that were not served from the prompt cache. It is
 // a better proxy for work done than Total, which cache reads dominate.
 func (u Usage) Fresh() int64 { return u.Input + u.Output + u.CacheWrite }
@@ -65,11 +68,39 @@ func (w Window) String() string {
 	return [...]string{"5h", "today", "7d"}[w]
 }
 
+// Start returns the instant the window begins at.
+func (w Window) Start(now time.Time) time.Time { return windowStarts(now)[w] }
+
 // Limit is a provider-side rate limit as last reported by the provider.
 type Limit struct {
 	Name        string
 	UsedPercent float64
-	ResetsAt    time.Time // zero if unknown
+	ResetsAt    time.Time     // zero if unknown
+	Window      time.Duration // length of the limited period, 0 if unknown
+}
+
+// Pace projects a [Limit] forward at its average rate so far.
+type Pace struct {
+	AtReset float64   // percentage used by the time the window resets; may exceed 100
+	FullAt  time.Time // when the limit is reached, zero if not before the reset
+}
+
+// Pace projects l as reported at the given time. It returns false if the
+// window is unknown or closed, or too young for its rate to mean anything.
+func (l Limit) Pace(at time.Time) (Pace, bool) {
+	if l.Window <= 0 || l.ResetsAt.IsZero() || !at.Before(l.ResetsAt) {
+		return Pace{}, false
+	}
+	elapsed := l.Window - l.ResetsAt.Sub(at)
+	if elapsed < l.Window/20 {
+		return Pace{}, false
+	}
+	p := Pace{AtReset: l.UsedPercent * float64(l.Window) / float64(elapsed)}
+	if p.AtReset >= 100 {
+		left := max(100-l.UsedPercent, 0) / l.UsedPercent * float64(elapsed)
+		p.FullAt = at.Add(time.Duration(left))
+	}
+	return p, true
 }
 
 // Breakdown is one row of a per-model, per-agent or per-tool table. Which
@@ -119,6 +150,8 @@ type Snapshot struct {
 
 	Limits   []Limit
 	LimitsAt time.Time // when Limits were last refreshed by the tool
+	// LimitsNote says why Limits cannot be renewed, if that is known.
+	LimitsNote string `json:",omitempty"`
 
 	Windows  [NumWindows]WindowStats
 	Activity []int64   // fresh tokens per ActivityBucket, oldest first
